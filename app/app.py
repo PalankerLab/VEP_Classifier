@@ -4,7 +4,6 @@ Drag-and-drop interface for raw VEP files.
 """
 from flask import Flask, render_template, request, jsonify
 import os
-import numpy as np
 from werkzeug.utils import secure_filename
 from app.predict_from_raw import VEPPredictor
 import base64
@@ -139,6 +138,6 @@ if __name__ == '__main__':
     print("="*60)
     print(f"Model: {os.path.basename(MODEL_PATH)}")
     print(f"Classes: {', '.join(predictor.metadata['classes'])}")
-    print(f"Visit: http://localhost:8080")  # Changed from 5000
+    print("Visit: http://localhost:8080")
     print("="*60 + "\n")
-    app.run(debug=False, port=8080, host='0.0.0.0')  # Changed from 5000
+    app.run(debug=False, port=8080, host='0.0.0.0')

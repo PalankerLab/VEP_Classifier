@@ -1,18 +1,43 @@
-import pandas as pd
-import numpy as np
+"""
+Benchmark the 1D CNN against the classical baselines (SVM, LDA, Random Forest).
+
+Every model is run through exactly the protocol of notebooks/1DCNN_results.ipynb,
+so the CNN row here reproduces the notebook's numbers and the baselines are
+directly comparable to it:
+
+  * same preprocessing (config.TMIN / config.TMAX, no artifact removal,
+    normalization + DWT + SNR filtering at their defaults)
+  * same excluded animals (config.EXCLUDE)
+  * 1) PRIMA LE DA, 10-fold CV                       -> BA mean ± SD over folds
+  * 2) train PRIMA LE DA, test the other conditions   -> BA mean ± SD over N_SEEDS seeds
+       (one fit per seed on the pooled test set, scored per condition + "mixed")
+  * 3) all data pooled, 10-fold CV                    -> BA mean ± SD over folds
+  * 4) leave-one-condition-out / leave-one-animal-out on all data, and
+       leave-one-animal-out within PRIMA LE DA        -> BA mean ± SD over held-out groups
+  * every setting also gets a 95% bootstrap CI over traces (as in the notebook)
+
+Outputs (outputs/results/model_comparison_results/):
+  results.csv      one row per model; columns balanced_accuracy_<setting>[_sd|_ci_lo|_ci_hi], f1_<setting>
+  predictions.csv  every prediction (model, setting, seed, file, y_true, y_pred) for further analysis
+"""
 import os
+import re
 import time
 import traceback
 import warnings
 
-# --- Custom imports ---
+import numpy as np
+import pandas as pd
+from sklearn.metrics import balanced_accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold
+
+from core import config
 from core.helpers import get_data
+from core.preprocessing import preprocess_save_all
 from classifiers.CNN_classifier import CNN1D
 from classifiers.SVM_classifier import SVM
 from classifiers.LDA_classifier import LDA
 from classifiers.RandomForest_classifier import RandomForest
-from core.preprocessing import preprocess_save_all
-from core import config
 
 
 warnings.filterwarnings(
@@ -22,28 +47,59 @@ warnings.filterwarnings(
 
 
 # ==========================================================
-# CONFIG
+# CONFIG (matches notebooks/1DCNN_results.ipynb)
 # ==========================================================
-DEVICE = "PRIMA_LE_DA"
+TMIN = config.TMIN
+TMAX = config.TMAX
+DO_ARTIFACT_REMOVAL = False
+
+TRAIN = "PRIMA_LE_DA"
+TEST = ["PRIMA_RCS_DA", "MP20_LE_DA", "MP20_RCS_LA", "RB20_RCS_LA"]
+LABELS = config.LABELS
+
 N_SPLITS = 10
-LABELS = ["BC_Only", "BC_and_RGC"]
+N_SEEDS = 10          # repetitions of train PRIMA LE DA -> test
+CV_SEED = 42          # fold assignment + model seed for every CV setting
+RUN_GROUPED_CV = True # LoCo / LoAo settings (4); the slowest part of the run
+
 MODELS = ["CNN1D", "SVM", "LDA", "RandomForest"]
 
-LR = config.LR
-EPOCHS = config.EPOCHS
-BATCHSIZE = config.BATCHSIZE
-DROPOUT = config.DROPOUT
-L2_LAMBDA = config.L2_LAMBDA
+# Tune the classical baselines (SVM/LDA/RF) with nested CV so they are on an
+# equal footing with the tuned 1DCNN. LDA additionally uses uniform priors
+# regardless of this flag.
+TUNE_BASELINES = True
+
+CNN_FIT = dict(epochs=config.EPOCHS, batch_size=config.BATCHSIZE)
+
+# Column keys in results.csv (read by notebooks/model_comparison.ipynb)
+KEYS = {
+    "PRIMA_LE_DA": "prima",          # 10-fold CV
+    "PRIMA_RCS_DA": "prima_rcs",
+    "MP20_LE_DA": "mp20",
+    "MP20_RCS_LA": "mp20_la_rcs",
+    "RB20_RCS_LA": "rb20_rcs_la",
+    "Test Mixed": "mixed",
+    "All data": "all",               # 10-fold CV
+    "LoCo": "loco",
+    "LoAo": "loao",
+    "PRIMA LE DA LoAo": "prima_loao",
+}
 
 RESULTS_DIR = os.path.join(config.OUTPUTS_DIR, "results", "model_comparison_results")
 RESULTS_CSV = os.path.join(RESULTS_DIR, "results.csv")
+PREDICTIONS_CSV = os.path.join(RESULTS_DIR, "predictions.csv")
 LOG_FILE = os.path.join(RESULTS_DIR, "run.log")
+
+# Identifies the setup a results row was produced with; rows from another
+# setup are not treated as "done" when resuming.
+RUN_TAG = f"tmin={TMIN};tmax={TMAX};ar={DO_ARTIFACT_REMOVAL};exclude={','.join(config.EXCLUDE)};seeds={N_SEEDS}"
 
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
+
 # ==========================================================
 # LOGGING
-# ====================================================‚======
+# ==========================================================
 def log(msg):
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{timestamp}] {msg}"
@@ -51,215 +107,176 @@ def log(msg):
     with open(LOG_FILE, "a") as f:
         f.write(line + "\n")
 
+
 # ==========================================================
-# MAIN SEARCH LOOP
+# HELPERS
+# ==========================================================
+def animal(f):   # LE_PRIMA100_1_0_5ms_0.44mWmm2.csv -> "LE_PRIMA100_1"
+    return re.match(r"(.+?_\d+)_\d+(?:[._]\d+)?ms_", os.path.basename(f)).group(1)
+
+
+def make_model(name, seed):
+    if name == "CNN1D":
+        return CNN1D(random_state=seed, regularization="l2", learning_rate=config.LR,
+                     l2_lambda=config.L2_LAMBDA, dropout_rate=config.DROPOUT)
+    cls = {"SVM": SVM, "LDA": LDA, "RandomForest": RandomForest}[name]
+    return cls(random_state=seed, tune=TUNE_BASELINES)
+
+
+def fit_kwargs(name):
+    return CNN_FIT if name == "CNN1D" else {}
+
+
+def boot_ci(yt, yp, fs, B=2000):
+    """95% CI of the balanced accuracy, bootstrapping over traces (all
+    predictions of one trace -- e.g. from several seeds -- are drawn together).
+    Same procedure as in 1DCNN_results.ipynb."""
+    _, inv = np.unique(fs, return_inverse=True)
+    U = inv.max() + 1
+    W = np.random.default_rng(0).multinomial(U, np.full(U, 1 / U), B)[:, inv]
+    recalls = [(W * ((yt == c) & (yp == c))).sum(1) / (W * (yt == c)).sum(1) for c in LABELS]
+    ba = sum(recalls) / len(recalls)
+    return np.nanpercentile(ba, 2.5), np.nanpercentile(ba, 97.5)
+
+
+def kfold_cv(name, X, y, f):
+    """10-fold CV. Returns pooled (y_true, y_pred, files) and the per-fold BA / F1."""
+    out = make_model(name, CV_SEED).fit_cv(X, y, n_splits=N_SPLITS, **fit_kwargs(name))
+    yt, yp = np.asarray(out[0]), np.asarray(out[1])
+
+    # fit_cv pools predictions in fold order -> recover folds and matching files
+    folds = [te for _, te in StratifiedKFold(N_SPLITS, shuffle=True, random_state=CV_SEED).split(X, y)]
+    order = np.concatenate(folds)
+    assert (y[order] == yt).all(), "fold order mismatch"
+    bounds = np.cumsum([len(te) for te in folds])[:-1]
+    ba = [balanced_accuracy_score(t, p) for t, p in zip(np.split(yt, bounds), np.split(yp, bounds))]
+    f1 = [f1_score(t, p, average="weighted") for t, p in zip(np.split(yt, bounds), np.split(yp, bounds))]
+    return (yt, yp, f[order]), ba, f1
+
+
+def grouped_cv(name, X, y, f, groups):
+    """Leave-one-group-out CV. Returns pooled predictions and the per-group BA / F1,
+    plus the held-out group of every pooled prediction."""
+    yts, yps, fss, gs, ba, f1 = [], [], [], [], [], []
+    for g in sorted(set(groups)):
+        te, tr = groups == g, groups != g
+        t, p, _, _ = make_model(name, CV_SEED).fit_train_val(
+            X[tr], y[tr], X_val=X[te], y_val=y[te], **fit_kwargs(name))
+        t, p = np.asarray(t), np.asarray(p)
+        yts.append(t); yps.append(p); fss.append(f[te]); gs.append(groups[te])
+        ba.append(balanced_accuracy_score(t, p))
+        f1.append(f1_score(t, p, average="weighted"))
+    return (np.concatenate(yts), np.concatenate(yps), np.concatenate(fss)), ba, f1, np.concatenate(gs)
+
+
+# ==========================================================
+# MAIN
 # ==========================================================
 def compare_models():
-    # Load existing results if present (resume-safe)
+    # Resume: skip models that already have a row for this exact setup
     if os.path.exists(RESULTS_CSV):
         df_results = pd.read_csv(RESULTS_CSV)
-        log(f"Resuming search — {len(df_results)} configs already completed.")
+        done = set(df_results.loc[df_results["run_tag"] == RUN_TAG, "model"]) if "run_tag" in df_results else set()
+        log(f"Resuming — already done for this setup: {sorted(done) or 'none'}")
     else:
-        df_results = pd.DataFrame()
+        df_results, done = pd.DataFrame(), set()
         log("Starting new model comparison.")
+    log(f"Setup: {RUN_TAG}")
 
-    for idx, model in enumerate(MODELS):
+    # -------------------------------
+    # Preprocessing (once, shared by all models)
+    # -------------------------------
+    preprocess_save_all(tmin=TMIN, tmax=TMAX, do_artifact_removal=DO_ARTIFACT_REMOVAL, labels=LABELS)
+
+    data = {}   # condition -> (X, y, files)
+    for d in [TRAIN] + TEST:
+        X, y, _, f = get_data(d, labels=LABELS)
+        data[d] = np.asarray(X), np.asarray(y), np.asarray(f)
+        log(f"{d}: {len(y)} traces")
+    X_test, y_test, f_test = (np.concatenate([data[d][i] for d in TEST]) for i in range(3))
+    test_dev = np.repeat(TEST, [len(data[d][1]) for d in TEST])
+    X_all, y_all, f_all = (np.concatenate([data[d][i] for d in data]) for i in range(3))
+    cond_all = np.repeat(list(data), [len(data[d][1]) for d in data])
+
+    for model in MODELS:
+        if model in done:
+            log(f"Skipping {model} (already in results.csv for this setup)")
+            continue
         log("=" * 60)
-        log(f"Model {idx}")
+        log(f"Model {model}")
+        t0 = time.time()
 
         try:
-            # -------------------------------
-            # Preprocessing
-            # -------------------------------
-            preprocess_save_all(
-                normalize=True,
-                do_artifact_removal=False,
-                do_dwt_downsampling=True,
-                tmax=400,
-                SNR_filtering=True,
-                SNR_threshold=1.0,
-                include_blind=False,
-                labels=LABELS,
-            )
+            scores = {}   # setting -> (per-repetition BA, per-repetition F1)
+            preds = {}    # setting -> (y_true, y_pred, files, seed)
 
-            # -------------------------------
-            # Load data (PRIMA_LE_DA for CV)
-            # -------------------------------
-            X_prima, y_prima, _, _ = get_data(device="PRIMA_LE_DA", labels=LABELS)
+            # 1) PRIMA LE DA: 10-fold CV
+            X, y, f = data[TRAIN]
+            (yt, yp, fs), ba, f1 = kfold_cv(model, X, y, f)
+            scores["PRIMA_LE_DA"] = ba, f1
+            preds["PRIMA_LE_DA"] = yt, yp, fs, np.full(len(yt), CV_SEED)
 
-             # -------------------------------
-            # Load data (PRIMA_RCS_DA for CV)
-            # -------------------------------
-            X_prima_rcs, y_prima_rcs, _, _ = get_data(device="PRIMA_RCS_DA", labels=LABELS)
+            # 2) Train on PRIMA LE DA, test on the other conditions (repeated over seeds)
+            for seed in range(N_SEEDS):
+                yt, yp, _, _ = make_model(model, seed).fit_train_val(
+                    X, y, X_val=X_test, y_val=y_test, **fit_kwargs(model))
+                yt, yp = np.asarray(yt), np.asarray(yp)
+                for name, m in [(d, test_dev == d) for d in TEST] + [("Test Mixed", np.ones(len(yt), bool))]:
+                    b, f1s = scores.setdefault(name, ([], []))
+                    b.append(balanced_accuracy_score(yt[m], yp[m]))
+                    f1s.append(f1_score(yt[m], yp[m], average="weighted"))
+                    t, p, fs, s = preds.get(name, ([], [], [], []))
+                    preds[name] = np.r_[t, yt[m]], np.r_[p, yp[m]], np.r_[fs, f_test[m]], np.r_[s, np.full(m.sum(), seed)]
+                log(f"  {model} train/test seed {seed}: mixed BA {scores['Test Mixed'][0][-1]:.3f}")
 
+            # 3) All data combined: 10-fold CV
+            (yt, yp, fs), ba, f1 = kfold_cv(model, X_all, y_all, f_all)
+            scores["All data"] = ba, f1
+            preds["All data"] = yt, yp, fs, np.full(len(yt), CV_SEED)
 
-            # -------------------------------
-            # Load data (MP20_LE_DA for external test)
-            # -------------------------------
-            X_mp20,  y_mp20,  _, _ = get_data(device="MP20_LE_DA", labels=LABELS)
+            # 4) LoCo / LoAo on all data, LoAo within PRIMA LE DA
+            if RUN_GROUPED_CV:
+                animals_all = np.array([animal(fi) for fi in f_all])
+                for name, (Xg, yg, fg, groups) in {
+                    "LoCo": (X_all, y_all, f_all, cond_all),
+                    "LoAo": (X_all, y_all, f_all, animals_all),
+                    "PRIMA LE DA LoAo": (X, y, f, np.array([animal(fi) for fi in f])),
+                }.items():
+                    (yt, yp, fs), ba, f1, _ = grouped_cv(model, Xg, yg, fg, groups)
+                    scores[name] = ba, f1
+                    preds[name] = yt, yp, fs, np.full(len(yt), CV_SEED)
 
-            # -------------------------------
-            # Load data (MP20_RCS_LA for external test)
-            # -------------------------------
-            X_mp20_la_rcs, y_mp20_la_rcs, _, _ = get_data(device="MP20_RCS_LA", labels=LABELS)
-
-            # -------------------------------
-            # LOAD data (mixed test)
-            X_test_mixed, y_test_mixed, _, _ = get_data(device="TEST_ALL", labels=LABELS)
-            # -------------------------------
-
-            # -------------------------------
-            # 1) PRIMA_LE_DA -> PRIMA_LE_DA (Cross-validation)
-            # -------------------------------
-            if model == "CNN1D":
-                cnn_cv = CNN1D(regularization="l2", learning_rate=LR, l2_lambda=L2_LAMBDA, dropout_rate=DROPOUT)
-                y_true_prima, y_pred_prima, _ = cnn_cv.fit_cv(X_prima, y_prima, epochs=EPOCHS, batch_size=BATCHSIZE, n_splits=10)
-                metrics_prima = cnn_cv.evaluate(y_true_prima, y_pred_prima, verbose=False)
-
-            elif model == "SVM":
-                svm_cv = SVM()
-                y_true, y_pred = svm_cv.fit_cv(X_prima, y_prima, n_splits=10)
-                metrics_prima = svm_cv.evaluate(y_true, y_pred, verbose=False)
-
-            elif model == "LDA":
-                lda_cv = LDA()
-                y_true, y_pred = lda_cv.fit_cv(X_prima, y_prima, n_splits=10)
-                metrics_prima = lda_cv.evaluate(y_true, y_pred, verbose=False)
-
-            elif model == "RandomForest":
-                rf_cv = RandomForest()
-                y_true, y_pred = rf_cv.fit_cv(X_prima, y_prima, n_splits=10)
-                metrics_prima = rf_cv.evaluate(y_true, y_pred, verbose=False)
-
-            # -------------------------------
-            # 2) Train on PRIMA_LE_DA, test on MP20_LE_DA
-            # -------------------------------
-            if model == "CNN1D":
-                cnn_xd = CNN1D(regularization="l2", learning_rate=LR, l2_lambda=L2_LAMBDA, dropout_rate=DROPOUT)
-                y_true_mp20, y_pred_mp20, model_xd, _ = cnn_xd.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20, y_val=y_mp20, epochs=EPOCHS, batch_size=BATCHSIZE)
-                metrics_mp20 = cnn_xd.evaluate(y_true_mp20, y_pred_mp20, verbose=False)
-
-            elif model == "SVM":
-                svm_xd = SVM()
-                y_true_mp20, y_pred_mp20, model_xd, _ = svm_xd.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20, y_val=y_mp20)
-                metrics_mp20 = svm_xd.evaluate(y_true_mp20, y_pred_mp20, verbose=False)
-
-            elif model == "LDA":
-                lda_xd = LDA()
-                y_true_mp20, y_pred_mp20, model_xd, _ = lda_xd.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20, y_val=y_mp20)
-                metrics_mp20 = lda_xd.evaluate(y_true_mp20, y_pred_mp20, verbose=False)
-
-            elif model == "RandomForest":
-                rf_xd = RandomForest()
-                y_true_mp20, y_pred_mp20, model_xd, _ = rf_xd.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20, y_val=y_mp20)
-                metrics_mp20 = rf_xd.evaluate(y_true_mp20, y_pred_mp20, verbose=False)
-
-            # -------------------------------
-            # 3) Train on PRIMA_LE_DA, test on MP20_LE_DA light anesthesia RCS
-            # -------------------------------
-            if model == "CNN1D":
-                cnn_xd_la = CNN1D(regularization="l2", learning_rate=LR, l2_lambda=L2_LAMBDA, dropout_rate=DROPOUT)
-                y_true_mp20_la_rcs, y_pred_mp20_la_rcs, _, _ = cnn_xd_la.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20_la_rcs, y_val=y_mp20_la_rcs, epochs=EPOCHS, batch_size=BATCHSIZE)
-                metrics_mp20_la_rcs = cnn_xd_la.evaluate(y_true_mp20_la_rcs, y_pred_mp20_la_rcs, verbose=False)
-
-            elif model == "SVM":
-                svm_xd_la = SVM()
-                y_true_mp20_la_rcs, y_pred_mp20_la_rcs, _, _ = svm_xd_la.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20_la_rcs, y_val=y_mp20_la_rcs)
-                metrics_mp20_la_rcs = svm_xd_la.evaluate(y_true_mp20_la_rcs, y_pred_mp20_la_rcs, verbose=False)
-
-            elif model == "LDA":
-                lda_xd_la = LDA()
-                y_true_mp20_la_rcs, y_pred_mp20_la_rcs, _, _ = lda_xd_la.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20_la_rcs, y_val=y_mp20_la_rcs)
-                metrics_mp20_la_rcs = lda_xd_la.evaluate(y_true_mp20_la_rcs, y_pred_mp20_la_rcs, verbose=False)
-
-            elif model == "RandomForest":
-                rf_xd_la = RandomForest()
-                y_true_mp20_la_rcs, y_pred_mp20_la_rcs, _, _ = rf_xd_la.fit_train_val(X=X_prima, y=y_prima, X_val=X_mp20_la_rcs, y_val=y_mp20_la_rcs)
-                metrics_mp20_la_rcs = rf_xd_la.evaluate(y_true_mp20_la_rcs, y_pred_mp20_la_rcs, verbose=False)
-
-            # -------------------------------
-            # 4) Train on PRIMA_LE_DA, test on PRIMA_RCS_DA
-            # -------------------------------
-            if model == "CNN1D":
-                cnn_xd_rcs = CNN1D(regularization="l2", learning_rate=LR, l2_lambda=L2_LAMBDA, dropout_rate=DROPOUT)
-                y_true_prima_rcs, y_pred_prima_rcs, _, _ = cnn_xd_rcs.fit_train_val(X=X_prima, y=y_prima, X_val=X_prima_rcs, y_val=y_prima_rcs, epochs=EPOCHS, batch_size=BATCHSIZE)
-                metrics_prima_rcs = cnn_xd_rcs.evaluate(y_true_prima_rcs, y_pred_prima_rcs, verbose=False)
-
-            elif model == "SVM":
-                svm_xd_rcs = SVM()
-                y_true_prima_rcs, y_pred_prima_rcs, _, _ = svm_xd_rcs.fit_train_val(X=X_prima, y=y_prima, X_val=X_prima_rcs, y_val=y_prima_rcs)
-                metrics_prima_rcs = svm_xd_rcs.evaluate(y_true_prima_rcs, y_pred_prima_rcs, verbose=False)
-
-            elif model == "LDA":
-                lda_xd_rcs = LDA()
-                y_true_prima_rcs, y_pred_prima_rcs, _, _ = lda_xd_rcs.fit_train_val(X=X_prima, y=y_prima, X_val=X_prima_rcs, y_val=y_prima_rcs)
-                metrics_prima_rcs = lda_xd_rcs.evaluate(y_true_prima_rcs, y_pred_prima_rcs, verbose=False)
-
-            elif model == "RandomForest":
-                rf_xd_rcs = RandomForest()
-                y_true_prima_rcs, y_pred_prima_rcs, _, _ = rf_xd_rcs.fit_train_val(X=X_prima, y=y_prima, X_val=X_prima_rcs, y_val=y_prima_rcs)
-                metrics_prima_rcs = rf_xd_rcs.evaluate(y_true_prima_rcs, y_pred_prima_rcs, verbose=False)
-
-            # -------------------------------
-            # 5) Train on PRIMA_LE_DA, test on mixed test set
-            # -------------------------------
-            if model == "CNN1D":
-                cnn_xd_mixed = CNN1D(regularization="l2", learning_rate=LR, l2_lambda=L2_LAMBDA, dropout_rate=DROPOUT)
-                y_true_mixed, y_pred_mixed, _, _ = cnn_xd_mixed.fit_train_val(X=X_prima, y=y_prima, X_val=X_test_mixed, y_val=y_test_mixed, epochs=EPOCHS, batch_size=BATCHSIZE)
-                metrics_mixed = cnn_xd_mixed.evaluate(y_true_mixed, y_pred_mixed, verbose=False)
-
-            elif model == "SVM":
-                svm_xd_mixed = SVM()
-                y_true_mixed, y_pred_mixed, _, _ = svm_xd_mixed.fit_train_val(X=X_prima, y=y_prima, X_val=X_test_mixed, y_val=y_test_mixed)
-                metrics_mixed = svm_xd_mixed.evaluate(y_true_mixed, y_pred_mixed, verbose=False)
-
-            elif model == "LDA":
-                lda_xd_mixed = LDA()
-                y_true_mixed, y_pred_mixed, _, _ = lda_xd_mixed.fit_train_val(X=X_prima, y=y_prima, X_val=X_test_mixed, y_val=y_test_mixed)
-                metrics_mixed = lda_xd_mixed.evaluate(y_true_mixed, y_pred_mixed, verbose=False)
-
-            elif model == "RandomForest":
-                rf_xd_mixed = RandomForest()
-                y_true_mixed, y_pred_mixed, _, _ = rf_xd_mixed.fit_train_val(X=X_prima, y=y_prima, X_val=X_test_mixed, y_val=y_test_mixed)
-                metrics_mixed = rf_xd_mixed.evaluate(y_true_mixed, y_pred_mixed, verbose=False)
-                
             # -------------------------------
             # Save results
             # -------------------------------
-            result_row = {
-                "model": model,
-                "balanced_accuracy_prima": metrics_prima["balanced_accuracy"],
-                "f1_prima": metrics_prima["f1"],
-                "balanced_accuracy_mp20": metrics_mp20["balanced_accuracy"],
-                "f1_mp20": metrics_mp20["f1"],
-                "balanced_accuracy_mp20_la_rcs": metrics_mp20_la_rcs["balanced_accuracy"],
-                "f1_mp20_la_rcs": metrics_mp20_la_rcs["f1"],
-                "balanced_accuracy_prima_rcs": metrics_prima_rcs["balanced_accuracy"],
-                "f1_prima_rcs": metrics_prima_rcs["f1"],
-                "balanced_accuracy_mixed": metrics_mixed["balanced_accuracy"],
-                "f1_mixed": metrics_mixed["f1"],
-            }
+            row = {"model": model, "run_tag": RUN_TAG}
+            for name, (ba, f1) in scores.items():
+                k = KEYS[name]
+                yt, yp, fs, _ = preds[name]
+                lo, hi = boot_ci(yt, yp, fs)
+                row |= {
+                    f"balanced_accuracy_{k}": np.mean(ba),
+                    f"balanced_accuracy_{k}_sd": np.std(ba, ddof=1) if len(ba) > 1 else np.nan,
+                    f"balanced_accuracy_{k}_ci_lo": lo,
+                    f"balanced_accuracy_{k}_ci_hi": hi,
+                    f"f1_{k}": np.mean(f1),
+                    f"n_{k}": len(ba),   # folds / seeds / held-out groups
+                }
 
-            df_results = pd.concat(
-                [df_results, pd.DataFrame([result_row])],
-                ignore_index=True,
-            )
+            df_results = pd.concat([df_results, pd.DataFrame([row])], ignore_index=True)
             df_results.to_csv(RESULTS_CSV, index=False)
 
-            log(
-                f"Model: {model} | "
-                f"PRIMA_LE_DA(CV) BalAcc: {metrics_prima['balanced_accuracy']:.4f}, "
-                f"F1: {metrics_prima['f1']:.4f} | "
-                f"MP20_LE_DA(Test) BalAcc: {metrics_mp20['balanced_accuracy']:.4f}, "
-                f"F1: {metrics_mp20['f1']:.4f}"
-                f"MP20_RCS_LA(Test) BalAcc: {metrics_mp20_la_rcs['balanced_accuracy']:.4f}, "
-                f"F1: {metrics_mp20_la_rcs['f1']:.4f} "
-                f"PRIMA_RCS_DA(Test) BalAcc: {metrics_prima_rcs['balanced_accuracy']:.4f}, "
-                f"F1: {metrics_prima_rcs['f1']:.4f}"
-                f"Mixed(Test) BalAcc: {metrics_mixed['balanced_accuracy']:.4f}, "
-                f"F1: {metrics_mixed['f1']:.4f}"
-            )
-            log(f"Results saved to {RESULTS_CSV}")
+            df_preds = pd.concat([
+                pd.DataFrame({"model": model, "setting": name, "seed": s.astype(int),
+                              "file": [os.path.basename(x) for x in fs], "y_true": yt, "y_pred": yp})
+                for name, (yt, yp, fs, s) in preds.items()
+            ])
+            df_preds.to_csv(PREDICTIONS_CSV, mode="a", header=not os.path.exists(PREDICTIONS_CSV), index=False)
+
+            log(f"Model: {model} ({(time.time() - t0) / 60:.1f} min) | " + " | ".join(
+                f"{name}: {row[f'balanced_accuracy_{KEYS[name]}']:.3f} ± {row[f'balanced_accuracy_{KEYS[name]}_sd']:.3f}"
+                for name in scores))
+            log(f"Results saved to {config.rel(RESULTS_CSV)}")
 
         except Exception as e:
             log("ERROR during model comparison:")

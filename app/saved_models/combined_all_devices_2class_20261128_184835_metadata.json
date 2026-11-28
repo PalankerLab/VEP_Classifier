@@ -1,5 +1,5 @@
 {
-  "training_date": "20260612_185516",
+  "training_date": "20261128_184835",
   "n_classes": 2,
   "classes": [
     "BC_Only",
@@ -18,10 +18,10 @@
     "random_state": 42
   },
   "device": "COMBINED_ALL",
-  "n_samples": 324,
+  "n_samples": 474,
   "class_counts": {
-    "BC_Only": 213,
-    "BC_and_RGC": 111
+    "BC_Only": 259,
+    "BC_and_RGC": 215
   },
   "training_params": {
     "epochs": 30,
@@ -35,11 +35,13 @@
       "MP20_RCS_LA",
       "RB20_RCS_LA"
     ],
-    "tmax": 320,
+    "tmin": 0,
+    "tmax": 500,
     "normalize": true,
-    "SNR_filtering": true,
-    "dwt_downsampling": true,
     "artifact_removal": false,
-    "dwt_level": 4
+    "dwt_downsampling": true,
+    "dwt_level": 4,
+    "SNR_filtering": true,
+    "SNR_threshold": 1.0
   }
 }
