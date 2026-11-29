@@ -48,7 +48,6 @@ ehthumbs.db
 Thumbs.db
 
 # Project Data & Results
-data/Labelled_VEP_Data/
 data/Preprocessed_VEP_Data/
 outputs/results/
 results_old/
